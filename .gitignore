@@ -1,0 +1,48 @@
+# Delphi
+*.dcu
+*.dcp
+*.dcpil
+*.drc
+*.bpl
+*.map
+*.identcache
+*.local
+*.projdata
+*.tvsconfig
+*.stat
+*.skincfg
+*.dproj.local
+__history/
+__recovery/
+Win32/
+Win64/
+
+# FPC / Lazarus
+*.ppu
+*.o
+*.or
+*.compiled
+*.lps
+packagefiles.xml
+lib/
+units/
+backup/
+
+# Build output
+bin/
+build/
+dist/
+*.exe
+*.dll
+
+# Runtime logs
+tmp/
+*.log
+*.log.*
+Logger.ini
+
+# IDE / OS
+.idea/
+.vscode/
+Thumbs.db
+Desktop.ini

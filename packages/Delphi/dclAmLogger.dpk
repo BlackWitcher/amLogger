@@ -1,0 +1,14 @@
+package dclAmLogger;
+
+{$DESCRIPTION 'amLogger component design-time package'}
+{$DESIGNONLY}
+{$IMPLICITBUILD OFF}
+
+requires
+  rtl;
+
+contains
+  amLogger in '..\..\src\amLogger.pas',
+  amLogger.Reg in '..\..\src\amLogger.Reg.pas';
+
+end.

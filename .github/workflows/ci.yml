@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  fpc-linux:
+    name: FPC 3.2.2 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-22.04 ]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install FPC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fpc
+
+      - name: Build library unit (zero compiler diagnostics)
+        run: |
+          set -euo pipefail
+          mkdir -p build/lib/fpclinux
+          log=$(mktemp)
+          fpc -Mdelphiunicode -B \
+            -FEbuild/lib/fpclinux -FUbuild/lib/fpclinux \
+            -Fusrc src/amLogger.pas 2>&1 | tee "$log"
+          if grep -Eiq '\b(Error|Fatal|Warning|Hint|Note):|(warning|note|hint|error)\(s\) issued' "$log"; then
+            echo "::error::Compiler diagnostics detected (Error/Fatal/Warning/Hint/Note)"
+            exit 1
+          fi
+
+      - name: Build and run ConsoleDemo (zero compiler diagnostics)
+        run: |
+          set -euo pipefail
+          mkdir -p build/examples/fpclinux
+          log=$(mktemp)
+          fpc -Mdelphiunicode -B \
+            -FEbuild/examples/fpclinux -FUbuild/examples/fpclinux \
+            -Fusrc examples/ConsoleDemo/ConsoleDemo.lpr 2>&1 | tee "$log"
+          if grep -Eiq '\b(Error|Fatal|Warning|Hint|Note):|(warning|note|hint|error)\(s\) issued' "$log"; then
+            echo "::error::Compiler diagnostics detected (Error/Fatal/Warning/Hint/Note)"
+            exit 1
+          fi
+          ./build/examples/fpclinux/ConsoleDemo > /dev/null
+
+      - name: Build design-time registration unit (zero compiler diagnostics)
+        run: |
+          set -euo pipefail
+          mkdir -p build/packages/fpclinux
+          log=$(mktemp)
+          fpc -Mdelphiunicode -B \
+            -FEbuild/packages/fpclinux -FUbuild/packages/fpclinux \
+            -Fusrc src/amLogger.Reg.pas 2>&1 | tee "$log"
+          if grep -Eiq '\b(Error|Fatal|Warning|Hint|Note):|(warning|note|hint|error)\(s\) issued' "$log"; then
+            echo "::error::Compiler diagnostics detected (Error/Fatal/Warning/Hint/Note)"
+            exit 1
+          fi
+
+      - name: Check sources contain no Windows-only dependencies
+        run: |
+          set -euo pipefail
+          for f in src/amLogger.pas src/amLogger.Reg.pas; do
+            if perl -0777 -pe 's/\{.*?\}//sg; s/\(\*.*?\*\)//sg; s#//[^\n]*##g' "$f" \
+              | grep -nE '\b(Windows|System\.AnsiStrings|MessageBox)\b'; then
+              echo "::error::Forbidden Windows-only dependency found in $f"
+              exit 1
+            fi
+          done
