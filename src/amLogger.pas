@@ -1,7 +1,7 @@
 ﻿{*
   amLogger interface and class implementation.
   (c) 2020-2026 BlackWitcher
-  Cross-platform (Delphi + FPC), thread-safe file logger with defect fixes.
+  Cross-platform (Delphi + FPC), thread-safe file logger.
   License: MIT (see LICENSE).
 }
 {$IFDEF FPC}{$mode delphiunicode}{$H+}{$ENDIF}
@@ -332,7 +332,7 @@ type
 
 const
   // Library version (SemVer)
-  amLoggerVersion = '5.1.1';
+  amLoggerVersion = '5.1.2';
 
   // Message texts for status enum. A plain '' literal is used for portability:
   // EmptyStr has different types in Delphi and FPC 3.2.2.
