@@ -1,6 +1,6 @@
 {*
   amLogger IDE registration.
-  (c) 2020-2024 BlackWitcher
+  (c) 2020-2026 BlackWitcher
   License: MIT (see LICENSE).
 }
 unit amLogger.Reg;
@@ -20,7 +20,8 @@ procedure Register;
 implementation
 
 {$IFDEF FPC}
-  // Значок Lazarus подключается в amLoggerPkg.lpk через LCLBase (-dAMLOGGER_LAZARUS_ICON).
+  // The Lazarus icon resource is included by amLoggerPkg.lpk via LCLBase
+  // (define AMLOGGER_LAZARUS_ICON).
 {$ELSE}
   {$R amLogger.dcr}
 {$ENDIF}

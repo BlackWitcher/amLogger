@@ -1,7 +1,7 @@
 ﻿{*
-  amLogger interface and class implementation
-  (c) 2020-2024 BlackWitcher
-  Доработка: кроссплатформенность (Delphi + FPC), потокобезопасность, исправление дефектов.
+  amLogger interface and class implementation.
+  (c) 2020-2026 BlackWitcher
+  Cross-platform (Delphi + FPC), thread-safe file logger with defect fixes.
   License: MIT (see LICENSE).
 }
 {$IFDEF FPC}{$mode delphiunicode}{$H+}{$ENDIF}
@@ -21,21 +21,6 @@ type
 
   // Semantic category of the last logged error (stable across platforms)
   TamLogErrorKind = (leNone, leConfig, leFile, leWrite, leClean, leRotate, leThread, leHandler, leInternal);
-
-const
-  // Library version (SemVer)
-  amLoggerVersion = '5.1.0';
-
-  // Message texts for status enum:
-  TamLogStatusName : array[TamLogStatus] of String = ('', 'Critical','Warning','Info');
-
-  // Error kind names for diagnostics:
-  TamLogErrorKindName : array[TamLogErrorKind] of String =
-    ('None', 'Config', 'File', 'Write', 'Clean', 'Rotate', 'Thread', 'Handler', 'Internal');
-
-  // Rotation period names (used in INI and docs):
-  TamLogRotationPeriodName : array[TamLogRotationPeriod] of String =
-    ('none', 'hour', 'day', 'month', 'custom', 'week');
 
 type
 
@@ -98,7 +83,7 @@ type
     // Setup log filename
     function SetLogFilename(const AFilename: String): boolean;
 
-    // Load settings from INI file (explicit call only)
+    // Load settings from INI file (explicit call only).
     function LoadConfig(const AFileName: String = ''): Boolean;
 
     // Main logging procedure
@@ -164,15 +149,6 @@ type
   // Logger class
   TamLogger = class(TComponent, ILogger)
   private
-  const
-    // Размер буфера сброса по умолчанию (байт)
-    CDEFAULT_BUFFER_SIZE = 640 * 1024;
-    // History messages count
-    CHIST_COUNT = 10;
-    // Signature for ThreadID:
-    CTHREAD_LABEL = 'ThreadID';
-    // Section name in settings INI-file
-    CCFG_SECTION_NAME = 'Logger';
   var
     cs: TCriticalSection;
     FLifecycleCS: TCriticalSection;
@@ -210,12 +186,13 @@ type
     FCleanThread: TamCleanerThread;
     FBuf: TBytes;
     FBufPos: Integer;
-    FHistory: array[0..CHIST_COUNT - 1] of String;
+    // Fixed history ring: 10 recent messages, matching the documented History size.
+    FHistory: array[0..9] of String;
     FHistoryCount: Integer;
     FOnLog: TNotifyEvent;
 
-    procedure DoDump;  // Сброс буфера в файл (вызывается под cs)
-    function DoClean: Boolean; // Очистка файла от старых записей (вызывается под cs)
+    procedure DoDump; // Flush the buffer to the file (called with cs held)
+    function DoClean: Boolean; // Remove old records from the file (called with cs held)
     function RotationTriggered: Boolean;
     function RotationFlushBeforeAppend(NewBytes: Integer): Boolean;
     function RotationDue(const AFileStamp, ANow: TDateTime): Boolean;
@@ -230,7 +207,8 @@ type
     procedure FreeWriteThread;
     procedure CreateCleanThread;
     procedure FreeCleanThread;
-    procedure EnsureThreads; // Вызывается под FLifecycleCS
+    procedure EnsureThreads; // Called with FLifecycleCS held
+    procedure RefreshCurrentFileInfo(const AFileName: string);
     procedure AddToHistory(const Value: String);
     function GetSaveInterval: Int64;
     procedure SetSaveInterval(const Value: Int64);
@@ -307,18 +285,17 @@ type
     property HistoryCount: Integer read GetHistoryCount;
     property LastMessage: String read GetLastMessage;
 
-    // Текущая кодировка задаётся только через сеттер (логгер клонирует объект);
-    // для получения копии используйте CloneEncoding.
+    // Encoding is write-only: the setter clones the object; use CloneEncoding to get a copy.
     property Encoding: TEncoding write SetEncoding;
 
-    // Диагностика ошибок (только в классе, ILogger не меняется)
+    // Error diagnostics (class-only; ILogger intentionally keeps its original shape)
     property LastError: String read GetLastError;
     property LastErrorKind: TamLogErrorKind read GetLastErrorKind;
     property LastErrorException: ExceptClass read GetLastErrorException;
     property FailCount: Int64 read GetFailCount;
     property DroppedCount: Int64 read GetDroppedCount;
   published
-    // Редактируемые свойства компонента (видны в Object Inspector)
+    // Published component properties visible in the Object Inspector
     property SaveInterval: Int64 read GetSaveInterval write SetSaveInterval;
     property BufferSize: Integer read GetBufferSize write SetBufferSize;
     property KeepInterval: Int64 read GetKeepInterval write SetKeepInterval;
@@ -353,6 +330,22 @@ type
     procedure Execute; override;
   end;
 
+const
+  // Library version (SemVer)
+  amLoggerVersion = '5.1.1';
+
+  // Message texts for status enum. A plain '' literal is used for portability:
+  // EmptyStr has different types in Delphi and FPC 3.2.2.
+  TamLogStatusName : array[TamLogStatus] of String = ('', 'Critical', 'Warning', 'Info');
+
+  // Error kind names for diagnostics:
+  TamLogErrorKindName : array[TamLogErrorKind] of String =
+    ('None', 'Config', 'File', 'Write', 'Clean', 'Rotate', 'Thread', 'Handler', 'Internal');
+
+  // Rotation period names (used in INI and docs):
+  TamLogRotationPeriodName : array[TamLogRotationPeriod] of String =
+    ('none', 'hour', 'day', 'month', 'custom', 'week');
+
 function DateTimeToMsec(dt: TDateTime): Int64;
 function MsecToDateTime(msec: Int64): TDateTime;
 
@@ -361,14 +354,102 @@ implementation
 uses
   IniFiles{$IFDEF FPC}{$IFDEF UNIX}, cthreads, cwstring{$ENDIF}{$ENDIF}{$IFNDEF FPC}, System.IOUtils{$ENDIF};
 
-{$IFDEF FPC}
 type
+{$IFDEF FPC}
   TPlatformString = AnsiString;
 {$ELSE}
-type
   TPlatformString = string;
 {$ENDIF}
 
+{$IFDEF FPC}
+  PUtf32Char = PUnicodeChar;
+{$ELSE}
+  PUtf32Char = PChar;
+{$ENDIF}
+
+  // UTF-32 LE/BE encoding: the standard TEncoding implementation supports neither
+  // code pages 12000/12001 in Delphi nor in FPC 3.2.2 on Windows, so the logger
+  // provides its own minimal UTF-32 codec.
+  TTamUtf32Encoding = class(TEncoding)
+  private
+    FBigEndian: Boolean;
+    function DecodeOne(Bytes: PByte; AvailableBytes: Integer;
+      out CP: Cardinal; out Used: Integer): Boolean;
+  protected
+    function GetByteCount(Chars: PUtf32Char; CharCount: Integer): Integer; overload; override;
+    function GetBytes(Chars: PUtf32Char; CharCount: Integer; Bytes: PByte;
+      ByteCount: Integer): Integer; overload; override;
+    function GetCharCount(Bytes: PByte; ByteCount: Integer): Integer; overload; override;
+    function GetChars(Bytes: PByte; ByteCount: Integer; Chars: PUtf32Char;
+      CharCount: Integer): Integer; overload; override;
+    {$IFDEF FPC}
+    // These overrides only exist in the FPC TEncoding API; parameters are
+    // intentionally unused for UTF-32 conversion.
+    {$push}{$warn 5024 off}
+    function GetAnsiBytes(Chars: PAnsiChar; CharCount: Integer): TBytes; override;
+    function GetAnsiString(Bytes: PByte; ByteCount: Integer): AnsiString; override;
+    {$pop}
+    {$ENDIF}
+    function GetCodePage: Cardinal; override;
+    function GetEncodingName: UnicodeString; override;
+  public
+    constructor Create(ABigEndian: Boolean);
+    function Clone: TEncoding; override;
+    function GetMaxByteCount(CharCount: Integer): Integer; override;
+    function GetMaxCharCount(ByteCount: Integer): Integer; override;
+    function GetPreamble: TBytes; override;
+  end;
+
+  TRotatedFileRec = record
+    FilePath: string;
+    StampMsec: Int64;
+    Seq: Integer;
+  end;
+  TRotatedFileArray = array of TRotatedFileRec;
+
+  TUnicodeReaderKind = (urkUtf16LE, urkUtf16BE, urkUtf32LE, urkUtf32BE);
+
+  TEncodedReader = record
+    FS: TFileStream;
+    Kind: TUnicodeReaderKind;
+    Buffer: TBytes;
+    BufPos: Integer;
+    BufLen: Integer;
+    BytesRead: Int64;
+  end;
+
+const
+  // Default logging parameters
+  CDEFAULT_BUFFER_SIZE = 640 * 1024;
+  CDEFAULT_FILENAME = 'Logger.log';
+  CDEFAULT_CONFIG_FILENAME = 'Logger.ini';
+  CDEFAULT_SAVE_INTERVAL = 10000;
+  CDEFAULT_KEEP_INTERVAL = 0;
+  CDEFAULT_CLEAR_INTERVAL = 0;
+  CDEFAULT_ROTATION_MAX_SIZE = 10 * 1024 * 1024;
+  CDEFAULT_ROTATION_MAX_FILES = 5;
+
+  // INI section and log-record markers
+  CCFG_SECTION_NAME = 'Logger';
+  CTHREAD_LABEL = 'ThreadID';
+  CTHREAD_MARKER = ', ThreadID:';
+
+  // Internal limits
+  CINFINITE_WAIT = Cardinal($FFFFFFFF);
+  CMAX_WAIT_MS = Cardinal($7FFFFFFF);
+  CCOPY_CHUNK = 65536;
+  CHEAD_MAX_CHARS = 64;
+  CROTATED_SEQ_LIMIT = 1000000;
+
+  // Compaction temporary suffixes
+  CCOMPACT_TMP_SUFFIX = '.compact.tmp';
+  CCOMPACT_BAK_SUFFIX = '.compact.bak';
+
+  // Date helpers
+  CMSEC_PER_DAY: Double = 24.0 * 60.0 * 60.0 * 1000.0;
+  CDAYS_IN_MONTH: array[1..12] of Byte = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31);
+
+{$REGION 'Internal helper routines'}
 function RenameFileNoHint(const AOldName, ANewName: string): Boolean;
 begin
   {$IFDEF FPC}
@@ -377,6 +458,7 @@ begin
   try
     TFile.Move(AOldName, ANewName);
     Result := True;
+
   except
     Result := False;
   end;
@@ -403,293 +485,57 @@ begin
   Result := StrToInt64Def(TPlatformString(S), Default);
 end;
 
-type
-{$IFDEF FPC}
-  PUtf32Char = PUnicodeChar;
-{$ELSE}
-  PUtf32Char = PChar;
-{$ENDIF}
-
-  // TEncoding для UTF-32 LE/BE: стандартный TEncoding.Delphi не поддерживает
-  // кодовые страницы 12000/12001, а FPC 3.2.2 на Windows — тем более.
-  TTamUtf32Encoding = class(TEncoding)
-  private
-    FBigEndian: Boolean;
-    function DecodeOne(Bytes: PByte; AvailableBytes: Integer;
-      out CP: Cardinal; out Used: Integer): Boolean;
-  protected
-    function GetByteCount(Chars: PUtf32Char; CharCount: Integer): Integer; overload; override;
-    function GetBytes(Chars: PUtf32Char; CharCount: Integer; Bytes: PByte;
-      ByteCount: Integer): Integer; overload; override;
-    function GetCharCount(Bytes: PByte; ByteCount: Integer): Integer; overload; override;
-    function GetChars(Bytes: PByte; ByteCount: Integer; Chars: PUtf32Char;
-      CharCount: Integer): Integer; overload; override;
-    {$IFDEF FPC}
-    // Сигнатуры override из TEncoding FPC: параметры не используются в UTF-32.
-    {$push}{$warn 5024 off}
-    function GetAnsiBytes(Chars: PAnsiChar; CharCount: Integer): TBytes; override;
-    function GetAnsiString(Bytes: PByte; ByteCount: Integer): AnsiString; override;
-    {$pop}
-    {$ENDIF}
-    function GetCodePage: Cardinal; override;
-    function GetEncodingName: UnicodeString; override;
-  public
-    constructor Create(ABigEndian: Boolean);
-    function Clone: TEncoding; override;
-    function GetMaxByteCount(CharCount: Integer): Integer; override;
-    function GetMaxCharCount(ByteCount: Integer): Integer; override;
-    function GetPreamble: TBytes; override;
-  end;
-
-constructor TTamUtf32Encoding.Create(ABigEndian: Boolean);
+function ReadIniInt64(AIni: TIniFile; const ASection, AIdent: string;
+  const ADefault: Int64): Int64;
 begin
-  inherited Create;
-  FBigEndian := ABigEndian;
-  FIsSingleByte := False;
-  FMaxCharSize := 4;
+  Result := StrToInt64DefU(ReadIniString(AIni, ASection, AIdent, ''),
+    ADefault);
 end;
 
-function TTamUtf32Encoding.Clone: TEncoding;
+function NonNegativeInt64(const AValue: Int64): Int64; inline;
 begin
-  Result := TTamUtf32Encoding.Create(FBigEndian);
-end;
-
-function TTamUtf32Encoding.GetCodePage: Cardinal;
-begin
-  if FBigEndian then
-    Result := 12001
+  if AValue < 0 then
+    Result := 0
   else
-    Result := 12000;
+    Result := AValue;
 end;
 
-function TTamUtf32Encoding.GetEncodingName: UnicodeString;
+function NonNegativeInteger(const AValue: Int64): Integer; inline;
 begin
-  Result := '';
-  if FBigEndian then
-    Result := 'utf-32be'
+  if AValue < 0 then
+    Result := 0
+  else if AValue > MaxInt then
+    Result := MaxInt
   else
-    Result := 'utf-32le';
+    Result := Integer(AValue);
 end;
 
-function TTamUtf32Encoding.GetPreamble: TBytes;
+function NonNegativeDateTime(const AValue: TDateTime): TDateTime; inline;
 begin
-  Result := nil;
-  SetLength(Result, 4);
-  if FBigEndian then
-  begin
-    Result[0] := $00;
-    Result[1] := $00;
-    Result[2] := $FE;
-    Result[3] := $FF;
-  end
+  if AValue < 0 then
+    Result := 0
   else
-  begin
-    Result[0] := $FF;
-    Result[1] := $FE;
-    Result[2] := $00;
-    Result[3] := $00;
-  end;
+    Result := AValue;
 end;
-
-function TTamUtf32Encoding.GetMaxByteCount(CharCount: Integer): Integer;
-begin
-  Result := CharCount * 4;
-end;
-
-function TTamUtf32Encoding.GetMaxCharCount(ByteCount: Integer): Integer;
-begin
-  Result := ((ByteCount div 4) + 1) * 2;
-end;
-
-function TTamUtf32Encoding.DecodeOne(Bytes: PByte; AvailableBytes: Integer;
-  out CP: Cardinal; out Used: Integer): Boolean;
-var
-  B0, B1, B2, B3: Byte;
-begin
-  Result := False;
-  CP := 0;
-  Used := 0;
-  if AvailableBytes < 4 then
-    Exit;
-  B0 := Bytes^;
-  Inc(Bytes);
-  B1 := Bytes^;
-  Inc(Bytes);
-  B2 := Bytes^;
-  Inc(Bytes);
-  B3 := Bytes^;
-  if FBigEndian then
-    CP := (Cardinal(B0) shl 24) or (Cardinal(B1) shl 16) or
-          (Cardinal(B2) shl 8) or Cardinal(B3)
-  else
-    CP := Cardinal(B0) or (Cardinal(B1) shl 8) or
-          (Cardinal(B2) shl 16) or (Cardinal(B3) shl 24);
-  Used := 4;
-  Result := True;
-end;
-
-function TTamUtf32Encoding.GetByteCount(Chars: PUtf32Char; CharCount: Integer): Integer;
-var
-  I: Integer;
-  U, U2: Cardinal;
-begin
-  Result := 0;
-  I := 0;
-  while I < CharCount do
-  begin
-    U := Ord(Chars[I]) and $FFFF;
-    if (U >= $D800) and (U <= $DBFF) and (I + 1 < CharCount) then
-    begin
-      U2 := Ord(Chars[I + 1]) and $FFFF;
-      if (U2 >= $DC00) and (U2 <= $DFFF) then
-        Inc(I);
-    end;
-    Inc(Result, 4);
-    Inc(I);
-  end;
-end;
-
-function TTamUtf32Encoding.GetBytes(Chars: PUtf32Char; CharCount: Integer;
-  Bytes: PByte; ByteCount: Integer): Integer;
-var
-  I, J: Integer;
-  U, U2, CP: Cardinal;
-
-  procedure PutCP(AValue: Cardinal);
-  begin
-    if J + 4 > ByteCount then
-      Exit;
-    if FBigEndian then
-    begin
-      Bytes[J] := Byte((AValue shr 24) and $FF);
-      Bytes[J + 1] := Byte((AValue shr 16) and $FF);
-      Bytes[J + 2] := Byte((AValue shr 8) and $FF);
-      Bytes[J + 3] := Byte(AValue and $FF);
-    end
-    else
-    begin
-      Bytes[J] := Byte(AValue and $FF);
-      Bytes[J + 1] := Byte((AValue shr 8) and $FF);
-      Bytes[J + 2] := Byte((AValue shr 16) and $FF);
-      Bytes[J + 3] := Byte((AValue shr 24) and $FF);
-    end;
-    Inc(J, 4);
-  end;
-
-begin
-  J := 0;
-  I := 0;
-  while I < CharCount do
-  begin
-    if J + 4 > ByteCount then
-      Break;
-    U := Ord(Chars[I]) and $FFFF;
-    if (U >= $D800) and (U <= $DBFF) and (I + 1 < CharCount) then
-    begin
-      U2 := Ord(Chars[I + 1]) and $FFFF;
-      if (U2 >= $DC00) and (U2 <= $DFFF) then
-      begin
-        CP := $10000 + ((U - $D800) shl 10) + (U2 - $DC00);
-        Inc(I);
-      end
-      else
-        CP := $FFFD;
-    end
-    else if (U >= $D800) and (U <= $DFFF) then
-      CP := $FFFD
-    else
-      CP := U;
-    PutCP(CP);
-    Inc(I);
-  end;
-  Result := J;
-end;
-
-function TTamUtf32Encoding.GetCharCount(Bytes: PByte; ByteCount: Integer): Integer;
-var
-  I: Integer;
-  CP: Cardinal;
-  Used: Integer;
-begin
-  Result := 0;
-  I := 0;
-  while I + 3 < ByteCount do
-  begin
-    if not DecodeOne(@Bytes[I], ByteCount - I, CP, Used) then
-      Break;
-    if CP > $FFFF then
-      Inc(Result, 2)
-    else
-      Inc(Result, 1);
-    Inc(I, Used);
-  end;
-end;
-
-function TTamUtf32Encoding.GetChars(Bytes: PByte; ByteCount: Integer;
-  Chars: PUtf32Char; CharCount: Integer): Integer;
-var
-  I, J: Integer;
-  CP: Cardinal;
-  Used: Integer;
-
-  procedure PutUnit(AUnit: Word);
-  begin
-    if J >= CharCount then
-      Exit;
-    Chars[J] := WideChar(AUnit);
-    Inc(J);
-  end;
-
-begin
-  J := 0;
-  I := 0;
-  while (I + 3 < ByteCount) and (J < CharCount) do
-  begin
-    if not DecodeOne(@Bytes[I], ByteCount - I, CP, Used) then
-      Break;
-    if CP <= $FFFF then
-      PutUnit(Word(CP))
-    else
-    begin
-      Dec(CP, $10000);
-      PutUnit(Word($D800 + (CP shr 10)));
-      PutUnit(Word($DC00 + (CP and $3FF)));
-    end;
-    Inc(I, Used);
-  end;
-  Result := J;
-end;
-
-{$IFDEF FPC}
-// Сигнатуры override из TEncoding FPC: параметры не используются в UTF-32.
-{$push}{$warn 5024 off}
-function TTamUtf32Encoding.GetAnsiBytes(Chars: PAnsiChar; CharCount: Integer): TBytes;
-begin
-  Result := nil;
-end;
-
-function TTamUtf32Encoding.GetAnsiString(Bytes: PByte; ByteCount: Integer): AnsiString;
-begin
-  Result := '';
-end;
-{$pop}
-{$ENDIF}
 
 function CreateEncodingByCodePage(CodePage: Integer): TEncoding;
 var
   Probe: TBytes;
 begin
-  if CodePage = 0 then
-    Result := TEncoding.ANSI.Clone
-  else if CodePage = 12000 then
-    Result := TTamUtf32Encoding.Create(False)
-  else if CodePage = 12001 then
-    Result := TTamUtf32Encoding.Create(True)
+  case CodePage of
+    0:
+      Result := TEncoding.ANSI.Clone;
+    12000:
+      Result := TTamUtf32Encoding.Create(False);
+    12001:
+      Result := TTamUtf32Encoding.Create(True);
   else
     Result := TEncoding.GetEncoding(CodePage);
+  end;
 
-  // FPC не проверяет код страницы при GetEncoding: неподдерживаемая страница
-  // может проявиться позже пустым/искажённым результатом или пустым именем.
+  // FPC's GetEncoding does not validate the code page eagerly: an unsupported
+  // page may only fail later with an empty name or broken round-trip. Probe it
+  // now so invalid values are reported consistently on all platforms.
   try
     {$IFDEF FPC}
     if Result.EncodingName = '' then
@@ -700,8 +546,9 @@ begin
     if (Length(Probe) = 0) or (Result.GetString(Probe) <> 'A') then
       raise Exception.Create(TPlatformString('Unsupported code page: ' +
         IntToStrU(Int64(CodePage))));
+
   except
-    Result.Free;
+    FreeAndNil(Result);
     raise;
   end;
 end;
@@ -710,22 +557,6 @@ function CreateDefaultEncoding: TEncoding;
 begin
   Result := TEncoding.GetEncoding(65001);
 end;
-
-const
-  CINFINITE_WAIT = Cardinal($FFFFFFFF);
-  CMAX_WAIT_MS = Cardinal($7FFFFFFF);
-  CCOPY_CHUNK = 65536;
-
-  CDEFAULT_FILENAME = 'Logger.log';
-  CDEFAULT_CONFIG_FILENAME = 'Logger.ini';
-  CDEFAULT_SAVE_INTERVAL = 10000;
-  CDEFAULT_KEEP_INTERVAL = 0;
-  CDEFAULT_CLEAR_INTERVAL = 0;
-  CDEFAULT_ROTATION_MAX_SIZE = 10 * 1024 * 1024;
-  CDEFAULT_ROTATION_MAX_FILES = 5;
-
-const
-  CMSEC_PER_DAY: Double = 24.0 * 60.0 * 60.0 * 1000.0;
 
 function DateTimeToMsec(dt: TDateTime): Int64;
 begin
@@ -758,20 +589,11 @@ end;
 
 function IsAbsolutePath(const APath: string): Boolean;
 begin
-  Result := False;
   if APath = '' then
-    Exit;
+    Exit(False);
   {$IFDEF MSWINDOWS}
-  if APath[1] = '\' then
-  begin
-    Result := True;
-    Exit;
-  end;
-  if (Length(APath) >= 2) and (APath[2] = ':') then
-  begin
-    Result := True;
-    Exit;
-  end;
+  if (APath[1] = '\') or ((Length(APath) >= 2) and (APath[2] = ':')) then
+    Exit(True);
   {$ENDIF}
   Result := APath[1] = '/';
 end;
@@ -780,6 +602,8 @@ function ResolvePathRelativeToExe(const APath: string): string;
 begin
   if APath = '' then
     Exit('');
+  // Anchor relative configuration paths to the executable directory rather
+  // than the current working directory, which may change at runtime.
   if IsAbsolutePath(APath) then
     Result := ExpandFileName(APath)
   else
@@ -788,32 +612,35 @@ end;
 
 function ResolveFilenameTemplate(const ATemplate: string; ATime: TDateTime): string;
 var
-  I, J: Integer;
+  i, j: Integer;
   Token, RawToken: string;
 begin
   Result := '';
-  I := 1;
-  while I <= Length(ATemplate) do
+  i := 1;
+  while i <= Length(ATemplate) do
   begin
-    if ATemplate[I] = '{' then
+    if ATemplate[i] = '{' then
     begin
-      if (I < Length(ATemplate)) and (ATemplate[I + 1] = '{') then
+      if (i < Length(ATemplate)) and (ATemplate[i + 1] = '{') then
       begin
         Result := Result + '{';
-        Inc(I, 2);
+        Inc(i, 2);
         Continue;
       end;
-      J := I + 1;
-      while (J <= Length(ATemplate)) and (ATemplate[J] <> '}') do
-        Inc(J);
-      if J > Length(ATemplate) then
+      j := i + 1;
+      while (j <= Length(ATemplate)) and (ATemplate[j] <> '}') do
+        Inc(j);
+      if j > Length(ATemplate) then
       begin
         Result := Result + '{';
-        Inc(I);
+        Inc(i);
         Continue;
       end;
-      RawToken := Copy(ATemplate, I, J - I + 1);
-      Token := LowerCase(Copy(ATemplate, I + 1, J - I - 1));
+      RawToken := Copy(ATemplate, i, j - i + 1);
+      Token := LowerCase(Copy(ATemplate, i + 1, j - i - 1));
+      // FPC 3.2.2 does not support string labels in case statements, so token
+      // matching stays as an if/else chain; unknown tokens are kept verbatim
+      // so the template never silently loses user text.
       if Token = 'app' then
         Result := Result + ChangeFileExt(ExtractFileName(ParamStr(0)), '')
       else if Token = 'date' then
@@ -836,25 +663,23 @@ begin
         Result := Result + string(FormatDateTime('zzz', ATime))
       else
         Result := Result + RawToken;
-      I := J + 1;
+      i := j + 1;
       Continue;
     end;
-    if (ATemplate[I] = '}') and (I < Length(ATemplate)) and (ATemplate[I + 1] = '}') then
+    if (ATemplate[i] = '}') and (i < Length(ATemplate)) and (ATemplate[i + 1] = '}') then
     begin
       Result := Result + '}';
-      Inc(I, 2);
+      Inc(i, 2);
       Continue;
     end;
-    Result := Result + ATemplate[I];
-    Inc(I);
+    Result := Result + ATemplate[i];
+    Inc(i);
   end;
 end;
 
 function DaysInMonthCount(Year, Month: Integer): Integer;
-const
-  Days: array[1..12] of Byte = (31,28,31,30,31,30,31,31,30,31,30,31);
 begin
-  Result := Days[Month];
+  Result := CDAYS_IN_MONTH[Month];
   if (Month = 2) and (Year mod 4 = 0) and
      ((Year mod 100 <> 0) or (Year mod 400 = 0)) then
     Result := 29;
@@ -877,6 +702,8 @@ function ParseRotationPeriodText(const S: string): TamLogRotationPeriod;
 var
   T: String;
 begin
+  // FPC 3.2.2 does not support string selectors in case statements, so the
+  // textual INI values are mapped with an if/else chain.
   T := LowerCase(Trim(S));
   if T = 'custom' then
     Result := lrpCustom
@@ -892,19 +719,26 @@ begin
     Result := lrpNone;
 end;
 
+function ReadIniBool(AIni: TIniFile; const ASection, AIdent: string;
+  const ADefault: Boolean): Boolean;
+begin
+  Result := ParseBoolText(ReadIniString(AIni, ASection, AIdent, ''),
+    ADefault);
+end;
+
 function ParseDigits(const S: string; Pos, Len: Integer; out Value: Integer): Boolean;
 var
-  I: Integer;
+  i: Integer;
 begin
   Result := False;
   Value := 0;
   if (Pos < 1) or (Pos + Len - 1 > Length(S)) then
     Exit;
-  for I := Pos to Pos + Len - 1 do
+  for i := Pos to Pos + Len - 1 do
   begin
-    if (S[I] < '0') or (S[I] > '9') then
+    if (S[i] < '0') or (S[i] > '9') then
       Exit;
-    Value := Value * 10 + Ord(S[I]) - Ord('0');
+    Value := Value * 10 + Ord(S[i]) - Ord('0');
   end;
   Result := True;
 end;
@@ -937,7 +771,9 @@ begin
       Exit;
   end
   else
+  begin
     Exit;
+  end;
 
   H := 0;
   Mi := 0;
@@ -962,6 +798,7 @@ begin
     Value := EncodeDate(Word(Y), Word(Mo), Word(D)) +
       EncodeTime(Word(H), Word(Mi), Word(Se), 0);
     Result := True;
+
   except
     Value := 0;
     Result := False;
@@ -1031,7 +868,7 @@ end;
 function BuildRotatedFileName(const AFileName: string; Stamp: TDateTime): string;
 var
   Dir, Name, Ext, Base, Candidate, StampText: string;
-  N: Integer;
+  n: Integer;
 begin
   Dir := ExtractFilePath(AFileName);
   Name := ExtractFileName(AFileName);
@@ -1045,23 +882,23 @@ begin
   Result := Candidate + Ext;
   if not FileExists(TPlatformString(Result)) then
     Exit;
-  N := 1;
-  while N < 1000000 do
+  n := 1;
+  while n < CROTATED_SEQ_LIMIT do
   begin
-    Result := Candidate + '-' + IntToStrU(N) + Ext;
+    Result := Candidate + '-' + IntToStrU(n) + Ext;
     if not FileExists(TPlatformString(Result)) then
       Exit;
-    Inc(N);
+    Inc(n);
   end;
   raise Exception.Create('Cannot build unique rotated file name');
 end;
 
-// Разбирает имя ротированного файла вида <base>-YYYYMMDD-HHNNSS-ZZZ[-N]<ext>
+// Parses a rotated file name shaped like <base>-YYYYMMDD-HHNNSS-ZZZ[-n]<ext>.
 function TryParseRotatedFileName(const AFileName, ABaseName, AExt: string;
   out AMsec: Int64; out ASeq: Integer): Boolean;
 var
   Prefix, Rest, ExtRest: string;
-  Y, Mo, D, H, Mi, S, Ms, I: Integer;
+  Y, Mo, D, H, Mi, S, Ms, i: Integer;
   DT: TDateTime;
 begin
   Result := False;
@@ -1094,8 +931,8 @@ begin
   begin
     if (Length(ExtRest) < 2) or (ExtRest[1] <> '-') then
       Exit;
-    for I := 2 to Length(ExtRest) do
-      if not IsDigitChar(ExtRest[I]) then
+    for i := 2 to Length(ExtRest) do
+      if not IsDigitChar(ExtRest[i]) then
         Exit;
     if not ParseDigits(ExtRest, 2, Length(ExtRest) - 1, ASeq) then
       Exit;
@@ -1112,6 +949,7 @@ begin
       EncodeTime(Word(H), Word(Mi), Word(S), Word(Ms));
     AMsec := DateTimeToMsec(DT);
     Result := True;
+
   except
     AMsec := 0;
     ASeq := 0;
@@ -1119,33 +957,25 @@ begin
   end;
 end;
 
-type
-  TRotatedFileRec = record
-    FilePath: string;
-    StampMsec: Int64;
-    Seq: Integer;
-  end;
-  TRotatedFileArray = array of TRotatedFileRec;
-
 procedure SortRotatedFiles(var Files: TRotatedFileArray);
 var
-  I, J: Integer;
+  i, j: Integer;
   Tmp: TRotatedFileRec;
 begin
-  for I := 1 to High(Files) do
+  for i := 1 to High(Files) do
   begin
-    Tmp := Files[I];
-    J := I - 1;
-    while (J >= 0) and
-      ((Files[J].StampMsec > Tmp.StampMsec) or
-       ((Files[J].StampMsec = Tmp.StampMsec) and (Files[J].Seq > Tmp.Seq)) or
-       ((Files[J].StampMsec = Tmp.StampMsec) and (Files[J].Seq = Tmp.Seq) and
-        (Files[J].FilePath > Tmp.FilePath))) do
+    Tmp := Files[i];
+    j := i - 1;
+    while (j >= 0) and
+      ((Files[j].StampMsec > Tmp.StampMsec) or
+       ((Files[j].StampMsec = Tmp.StampMsec) and (Files[j].Seq > Tmp.Seq)) or
+       ((Files[j].StampMsec = Tmp.StampMsec) and (Files[j].Seq = Tmp.Seq) and
+        (Files[j].FilePath > Tmp.FilePath))) do
     begin
-      Files[J + 1] := Files[J];
-      Dec(J);
+      Files[j + 1] := Files[j];
+      Dec(j);
     end;
-    Files[J + 1] := Tmp;
+    Files[j + 1] := Tmp;
   end;
 end;
 
@@ -1169,22 +999,26 @@ begin
           {$ELSE}
           AWriteTime := TFile.GetLastWriteTime(AFileName);
           {$ENDIF}
+
         except
           AWriteTime := 0;
         end;
         Result := True;
       end;
+
     finally
       FindClose(SR);
     end;
   end;
 end;
 
+// Checks whether the beginning of a line looks like the start of a log record.
+// Only the fixed prefix is available while scanning, so the timestamp field is
+// followed by ':' (lsNone without ThreadID), ', [status]' (no ThreadID),
+// or ', ThreadID:' (default format).
 function IsRecordMarkerText(const Head: String; HeadLen: Integer): Boolean;
-const
-  ThreadMarker = ', ThreadID:';
 var
-  I: Integer;
+  i, MarkerLen: Integer;
 begin
   Result := False;
   if (HeadLen < 24) or (Length(Head) < 24) then
@@ -1196,12 +1030,12 @@ begin
   end;
   if Head[24] <> ',' then
     Exit;
-  if (HeadLen >= 23 + Length(ThreadMarker)) and
-     (Length(Head) >= 23 + Length(ThreadMarker)) then
+  MarkerLen := Length(CTHREAD_MARKER);
+  if (HeadLen >= 23 + MarkerLen) and (Length(Head) >= 23 + MarkerLen) then
   begin
     Result := True;
-    for I := 1 to Length(ThreadMarker) do
-      if Head[23 + I] <> ThreadMarker[I] then
+    for i := 1 to MarkerLen do
+      if Head[23 + i] <> CTHREAD_MARKER[i] then
       begin
         Result := False;
         Break;
@@ -1214,6 +1048,9 @@ begin
     Result := True;
 end;
 
+// Validates fixed-format timestamp fields directly instead of relying on
+// exception-heavy EncodeDate/EncodeTime: cleaning calls this for every prefix
+// and malformed/partial lines are expected input.
 function TryParseLogTimestampText(const Head: String; out RecMsec: Int64): Boolean;
 var
   Y, Mo, D, H, Mi, S, Ms: Integer;
@@ -1225,11 +1062,11 @@ var
 
   function AllDigits(Pos, Len: Integer): Boolean;
   var
-    I: Integer;
+    i: Integer;
   begin
     Result := False;
-    for I := Pos to Pos + Len - 1 do
-      if (Head[I] < '0') or (Head[I] > '9') then
+    for i := Pos to Pos + Len - 1 do
+      if (Head[i] < '0') or (Head[i] > '9') then
         Exit;
     Result := True;
   end;
@@ -1266,12 +1103,15 @@ begin
     RecMsec := DateTimeToMsec(EncodeDate(Word(Y), Word(Mo), Word(D)) +
       EncodeTime(Word(H), Word(Mi), Word(S), Word(Ms)));
     Result := True;
+
   except
     Result := False;
     RecMsec := 0;
   end;
 end;
 
+// Probes file accessibility by opening and closing it; the caller reports the
+// failure via semantic diagnostics instead of receiving an exception.
 function IsLogFileWritable(const AFileName: string; out AError: string;
   out AExceptionClass: ExceptClass): Boolean;
 var
@@ -1286,11 +1126,13 @@ begin
     else
       FS := TFileStream.Create(TPlatformString(AFileName), fmCreate);
     try
-      // файл успешно открыт/создан
+      // The file is open (and created when missing) if Create succeeded above.
+
     finally
-      FS.Free;
+      FreeAndNil(FS);
     end;
     Result := True;
+
   except
     on E: Exception do
     begin
@@ -1299,18 +1141,6 @@ begin
     end;
   end;
 end;
-
-type
-  TUnicodeReaderKind = (urkUtf16LE, urkUtf16BE, urkUtf32LE, urkUtf32BE);
-
-  TEncodedReader = record
-    FS: TFileStream;
-    Kind: TUnicodeReaderKind;
-    Buffer: TBytes;
-    BufPos: Integer;
-    BufLen: Integer;
-    BytesRead: Int64;
-  end;
 
 procedure EncodedReaderInit(var R: TEncodedReader; AFS: TFileStream;
   AKind: TUnicodeReaderKind);
@@ -1350,7 +1180,7 @@ end;
 function EncodedReaderNextCP(var R: TEncodedReader; out CP: Cardinal): Boolean;
 var
   B0, B1, B2, B3: Byte;
-  I: Integer;
+  i: Integer;
 begin
   Result := False;
   CP := 0;
@@ -1370,11 +1200,13 @@ begin
              EncodedReaderReadByte(R, B3) then
           begin
             if R.Kind = urkUtf16LE then
-              I := Integer(B2) or (Integer(B3) shl 8)
+              i := Integer(B2) or (Integer(B3) shl 8)
             else
-              I := (Integer(B2) shl 8) or Integer(B3);
-            if (I >= $DC00) and (I <= $DFFF) then
-              CP := $10000 + ((CP - $D800) shl 10) + Cardinal(I - $DC00)
+              i := (Integer(B2) shl 8) or Integer(B3);
+            if (i >= $DC00) and (i <= $DFFF) then
+            begin
+              CP := $10000 + ((CP - $D800) shl 10) + Cardinal(i - $DC00);
+            end
             else
             begin
               EncodedReaderUnreadByte(R);
@@ -1403,14 +1235,15 @@ begin
   end;
 end;
 
-// Ищет смещение для ASCII-совместимых кодировок (UTF-8, ANSI/OEM, многобайтовые
-// кодовые страницы): байт перевода строки 10 и ASCII-маркеры записи совпадают.
+// Finds the byte offset for ASCII-compatible encodings (UTF-8, ANSI/OEM,
+// multibyte code pages): LF (10) and the ASCII record markers have identical
+// byte values, so scanning raw bytes is fast and sufficient without decoding.
 function FindCleanCutOffsetBytes(const AFileName: string; const APreamble: TBytes;
   CutoffMsec: Int64; out CutOffset: Int64): Boolean;
 var
   FS: TFileStream;
   Chunk, Header: TBytes;
-  N, I, HeadLen: Integer;
+  n, i, HeadLen: Integer;
   PosAbs, LineStart: Int64;
   InOld, StopScan, FoundCut, PreambleMatch, HasPreamble: Boolean;
   RecMsec: Int64;
@@ -1426,7 +1259,9 @@ var
       if TryParseLogTimestampText(Head, RecMsec) then
       begin
         if RecMsec <= CutoffMsec then
-          InOld := True
+        begin
+          InOld := True;
+        end
         else
         begin
           if InOld then
@@ -1439,7 +1274,8 @@ var
       end
       else
       begin
-        // Похоже на начало записи, но timestamp не разобран — считаем запись актуальной.
+        // Looks like a record start but the timestamp is malformed; treat the
+        // record as current so cleaning never deletes data on a bad header.
         if InOld then
         begin
           CutOffset := LineStart;
@@ -1468,8 +1304,8 @@ begin
       if FS.Read(Header[0], Length(APreamble)) = Length(APreamble) then
       begin
         PreambleMatch := True;
-        for I := 0 to High(APreamble) do
-          if Header[I] <> APreamble[I] then
+        for i := 0 to High(APreamble) do
+          if Header[i] <> APreamble[i] then
           begin
             PreambleMatch := False;
             Break;
@@ -1491,12 +1327,12 @@ begin
 
     while not StopScan do
     begin
-      N := FS.Read(Chunk[0], Length(Chunk));
-      if N <= 0 then
+      n := FS.Read(Chunk[0], Length(Chunk));
+      if n <= 0 then
         Break;
-      for I := 0 to N - 1 do
+      for i := 0 to n - 1 do
       begin
-        B := Chunk[I];
+        B := Chunk[i];
         if B = 10 then
         begin
           ProcessLine;
@@ -1507,7 +1343,7 @@ begin
         end
         else
         begin
-          if HeadLen < 64 then
+          if HeadLen < CHEAD_MAX_CHARS then
           begin
             SetLength(Head, HeadLen + 1);
             Head[HeadLen + 1] := Char(B);
@@ -1522,20 +1358,25 @@ begin
       ProcessLine;
 
     if FoundCut then
-      Result := True
+    begin
+      Result := True;
+    end
     else if InOld then
     begin
       CutOffset := PosAbs;
       Result := True;
     end;
+
   finally
-    FS.Free;
+    FreeAndNil(FS);
   end;
 end;
 
-// Ищет смещение начала первой записи, которая должна остаться после удаления
-// старых записей, с учётом кодировки файла и возможного BOM. Возвращает False,
-// если удалять нечего.
+// Finds the offset of the first record that must remain after removing old
+// records, honoring the file encoding and optional BOM. Returns False when
+// there is nothing to clean.
+// UTF-16/UTF-32 content is scanned as code points, not raw bytes, because byte
+// 0x0A can occur inside multi-byte code units in those encodings.
 function FindCleanCutOffset(const AFileName: string; Encoding: TEncoding;
   CutoffMsec: Int64; out CutOffset: Int64): Boolean;
 var
@@ -1558,7 +1399,9 @@ var
       if TryParseLogTimestampText(Head, RecMsec) then
       begin
         if RecMsec <= CutoffMsec then
-          InOld := True
+        begin
+          InOld := True;
+        end
         else
         begin
           if InOld then
@@ -1591,9 +1434,11 @@ begin
     12000: Kind := urkUtf32LE;
     12001: Kind := urkUtf32BE;
   else
-    Result := FindCleanCutOffsetBytes(AFileName, Encoding.GetPreamble,
-      CutoffMsec, CutOffset);
-    Exit;
+    begin
+      Result := FindCleanCutOffsetBytes(AFileName, Encoding.GetPreamble,
+        CutoffMsec, CutOffset);
+      Exit;
+    end;
   end;
 
   if not FileExists(TPlatformString(AFileName)) then
@@ -1637,7 +1482,7 @@ begin
       end
       else
       begin
-        if HeadLen < 64 then
+        if HeadLen < CHEAD_MAX_CHARS then
         begin
           SetLength(Head, HeadLen + 1);
           if CP <= $FFFF then
@@ -1654,24 +1499,23 @@ begin
 
     PosAbs := Reader.BytesRead;
     if FoundCut then
-      Result := True
+    begin
+      Result := True;
+    end
     else if InOld then
     begin
       CutOffset := PosAbs;
       Result := True;
     end;
+
   finally
-    FS.Free;
+    FreeAndNil(FS);
   end;
 end;
 
-const
-  CCOMPACT_TMP_SUFFIX = '.compact.tmp';
-  CCOMPACT_BAK_SUFFIX = '.compact.bak';
-
-// Восстановление после аварийного завершения во время компактизации:
-// если активный файл отсутствует, но есть .compact.bak — возвращаем его на место;
-// если активный файл на месте — удаляем оставшиеся временные/резервные файлы.
+// Recovers from an interrupted compaction: if the active file is missing but
+// .compact.bak exists, restore the backup; if the active file is in place,
+// remove leftover temporary/backup files.
 procedure RecoverCompactionFiles(const AFileName: string);
 var
   TempName, BackupName: string;
@@ -1693,16 +1537,16 @@ begin
   end;
 end;
 
-// Атомарная/безопасная замена активного файла подготовленным временным файлом.
+// Atomically/safely replaces the active file with a prepared temporary file.
 function ReplaceLogFile(const AFileName, ATempName, ABackupName: string): Boolean;
 begin
   {$IFDEF FPC}
   Result := False;
     {$IFDEF UNIX}
-  // На POSIX rename атомарно заменяет существующий файл.
+  // On POSIX, rename atomically replaces an existing file.
   Result := RenameFileNoHint(ATempName, AFileName);
     {$ELSE}
-  // FPC Windows: резервная копия + замена + восстановление при ошибке.
+  // FPC Windows: keep a backup, replace, and roll back on failure.
   if FileExists(TPlatformString(ABackupName)) then
     DeleteFile(TPlatformString(ABackupName));
   if not RenameFileNoHint(AFileName, ABackupName) then
@@ -1719,7 +1563,7 @@ begin
   end;
     {$ENDIF}
   {$ELSE}
-  // Delphi Windows: TFile.Replace использует ReplaceFile (атомарная замена с backup).
+  // Delphi Windows: TFile.Replace uses ReplaceFile (atomic replace + backup).
   try
     if FileExists(ABackupName) then
       DeleteFile(ABackupName);
@@ -1727,16 +1571,17 @@ begin
     if FileExists(ABackupName) then
       DeleteFile(ABackupName);
     Result := True;
+
   except
     Result := False;
   end;
   {$ENDIF}
 end;
 
-// Безопасная очистка файла: оставшиеся записи пишутся во временный файл в том же
-// каталоге, затем исходный файл заменяется (с резервной копией .compact.bak).
-// Кодировка и BOM (при наличии в исходном файле) сохраняются.
-// Возвращает новый размер файла.
+// Safe file cleaning: retained records are copied to a temporary file in the
+// same directory, then the original file is replaced (with a .compact.bak
+// backup during replacement). The encoding and BOM (when present in the source
+// file) are preserved. Returns the new file size.
 function CompactLogFile(const AFileName: string; Encoding: TEncoding;
   CutOffset: Int64): Int64;
 var
@@ -1744,7 +1589,7 @@ var
   Chunk, Bom, Head: TBytes;
   TempName, BackupName: string;
   Remaining, ToRead: Int64;
-  N, I: Integer;
+  n, i: Integer;
   HasBom: Boolean;
 begin
   Result := 0;
@@ -1764,15 +1609,17 @@ begin
 
     Bom := Encoding.GetPreamble;
     HasBom := False;
-    if Src.Size >= Length(Bom) then
+    // Without a preamble there is nothing to detect; also avoids indexing an
+    // empty dynamic array when the encoding has no BOM.
+    if (Length(Bom) > 0) and (Src.Size >= Length(Bom)) then
     begin
       SetLength(Head, Length(Bom));
       Src.Position := 0;
       if Src.Read(Head[0], Length(Bom)) = Length(Bom) then
       begin
         HasBom := True;
-        for I := 0 to High(Bom) do
-          if Head[I] <> Bom[I] then
+        for i := 0 to High(Bom) do
+          if Head[i] <> Bom[i] then
           begin
             HasBom := False;
             Break;
@@ -1796,18 +1643,20 @@ begin
           ToRead := Length(Chunk)
         else
           ToRead := Remaining;
-        N := Src.Read(Chunk[0], Integer(ToRead));
-        if N <> Integer(ToRead) then
+        n := Src.Read(Chunk[0], Integer(ToRead));
+        if n <> Integer(ToRead) then
           raise Exception.Create('Log compact: read failed');
-        Dst.WriteBuffer(Chunk[0], N);
-        Inc(Result, N);
-        Dec(Remaining, N);
+        Dst.WriteBuffer(Chunk[0], n);
+        Inc(Result, n);
+        Dec(Remaining, n);
       end;
+
     finally
-      Dst.Free;
+      FreeAndNil(Dst);
     end;
+
   finally
-    Src.Free;
+    FreeAndNil(Src);
   end;
 
   if FileExists(TPlatformString(BackupName)) then
@@ -1818,6 +1667,256 @@ begin
     raise Exception.Create(TPlatformString('Log compact: cannot replace "' + AFileName + '"'));
   end;
 end;
+{$ENDREGION}
+
+{$REGION 'TTamUtf32Encoding methods'}
+constructor TTamUtf32Encoding.Create(ABigEndian: Boolean);
+begin
+  inherited Create;
+  FBigEndian := ABigEndian;
+  FIsSingleByte := False;
+  FMaxCharSize := 4;
+end;
+
+function TTamUtf32Encoding.Clone: TEncoding;
+begin
+  Result := TTamUtf32Encoding.Create(FBigEndian);
+end;
+
+function TTamUtf32Encoding.GetCodePage: Cardinal;
+begin
+  if FBigEndian then
+    Result := 12001
+  else
+    Result := 12000;
+end;
+
+function TTamUtf32Encoding.GetEncodingName: UnicodeString;
+begin
+  if FBigEndian then
+    Result := 'utf-32be'
+  else
+    Result := 'utf-32le';
+end;
+
+function TTamUtf32Encoding.GetPreamble: TBytes;
+begin
+  Result := nil;
+  SetLength(Result, 4);
+  if FBigEndian then
+  begin
+    Result[0] := $00;
+    Result[1] := $00;
+    Result[2] := $FE;
+    Result[3] := $FF;
+  end
+  else
+  begin
+    Result[0] := $FF;
+    Result[1] := $FE;
+    Result[2] := $00;
+    Result[3] := $00;
+  end;
+end;
+
+function TTamUtf32Encoding.GetMaxByteCount(CharCount: Integer): Integer;
+begin
+  Result := CharCount * 4;
+end;
+
+function TTamUtf32Encoding.GetMaxCharCount(ByteCount: Integer): Integer;
+begin
+  // Allow a partial trailing code unit and worst-case surrogate pair expansion.
+  Result := ((ByteCount div 4) + 1) * 2;
+end;
+
+function TTamUtf32Encoding.DecodeOne(Bytes: PByte; AvailableBytes: Integer;
+  out CP: Cardinal; out Used: Integer): Boolean;
+var
+  B0, B1, B2, B3: Byte;
+begin
+  Result := False;
+  CP := 0;
+  Used := 0;
+  if AvailableBytes < 4 then
+    Exit;
+  B0 := Bytes^;
+  Inc(Bytes);
+  B1 := Bytes^;
+  Inc(Bytes);
+  B2 := Bytes^;
+  Inc(Bytes);
+  B3 := Bytes^;
+  if FBigEndian then
+    CP := (Cardinal(B0) shl 24) or (Cardinal(B1) shl 16) or
+          (Cardinal(B2) shl 8) or Cardinal(B3)
+  else
+    CP := Cardinal(B0) or (Cardinal(B1) shl 8) or
+          (Cardinal(B2) shl 16) or (Cardinal(B3) shl 24);
+  Used := 4;
+  Result := True;
+end;
+
+// PUtf32Char is a 16-bit character pointer on Delphi/FPC, so a UTF-16 surrogate
+// pair occupies two input elements but represents one UTF-32 code point.
+function TTamUtf32Encoding.GetByteCount(Chars: PUtf32Char; CharCount: Integer): Integer;
+var
+  i: Integer;
+  U, U2: Cardinal;
+begin
+  Result := 0;
+  i := 0;
+  while i < CharCount do
+  begin
+    U := Ord(Chars[i]) and $FFFF;
+    if (U >= $D800) and (U <= $DBFF) and (i + 1 < CharCount) then
+    begin
+      U2 := Ord(Chars[i + 1]) and $FFFF;
+      if (U2 >= $DC00) and (U2 <= $DFFF) then
+        Inc(i);
+    end;
+    Inc(Result, 4);
+    Inc(i);
+  end;
+end;
+
+function TTamUtf32Encoding.GetBytes(Chars: PUtf32Char; CharCount: Integer;
+  Bytes: PByte; ByteCount: Integer): Integer;
+var
+  i, j: Integer;
+  U, U2, CP: Cardinal;
+
+  procedure PutCP(AValue: Cardinal);
+  begin
+    if j + 4 > ByteCount then
+      Exit;
+    if FBigEndian then
+    begin
+      Bytes[j] := Byte((AValue shr 24) and $FF);
+      Bytes[j + 1] := Byte((AValue shr 16) and $FF);
+      Bytes[j + 2] := Byte((AValue shr 8) and $FF);
+      Bytes[j + 3] := Byte(AValue and $FF);
+    end
+    else
+    begin
+      Bytes[j] := Byte(AValue and $FF);
+      Bytes[j + 1] := Byte((AValue shr 8) and $FF);
+      Bytes[j + 2] := Byte((AValue shr 16) and $FF);
+      Bytes[j + 3] := Byte((AValue shr 24) and $FF);
+    end;
+    Inc(j, 4);
+  end;
+
+begin
+  j := 0;
+  i := 0;
+  while i < CharCount do
+  begin
+    if j + 4 > ByteCount then
+      Break;
+    U := Ord(Chars[i]) and $FFFF;
+    if (U >= $D800) and (U <= $DBFF) and (i + 1 < CharCount) then
+    begin
+      U2 := Ord(Chars[i + 1]) and $FFFF;
+      if (U2 >= $DC00) and (U2 <= $DFFF) then
+      begin
+        CP := $10000 + ((U - $D800) shl 10) + (U2 - $DC00);
+        Inc(i);
+      end
+      else
+      begin
+        CP := $FFFD;
+      end;
+    end
+    else if (U >= $D800) and (U <= $DFFF) then
+    begin
+      CP := $FFFD;
+    end
+    else
+    begin
+      CP := U;
+    end;
+    PutCP(CP);
+    Inc(i);
+  end;
+  Result := j;
+end;
+
+function TTamUtf32Encoding.GetCharCount(Bytes: PByte; ByteCount: Integer): Integer;
+var
+  i: Integer;
+  CP: Cardinal;
+  Used: Integer;
+begin
+  // Each UTF-32 code point above U+FFFF is represented by two UTF-16 chars.
+  Result := 0;
+  i := 0;
+  while i + 3 < ByteCount do
+  begin
+    if not DecodeOne(@Bytes[i], ByteCount - i, CP, Used) then
+      Break;
+    if CP > $FFFF then
+      Inc(Result, 2)
+    else
+      Inc(Result, 1);
+    Inc(i, Used);
+  end;
+end;
+
+function TTamUtf32Encoding.GetChars(Bytes: PByte; ByteCount: Integer;
+  Chars: PUtf32Char; CharCount: Integer): Integer;
+var
+  i, j: Integer;
+  CP: Cardinal;
+  Used: Integer;
+
+  // Emits one UTF-16 code unit; non-BMP values are split by this function.
+  procedure PutUnit(AUnit: Word);
+  begin
+    if j >= CharCount then
+      Exit;
+    Chars[j] := WideChar(AUnit);
+    Inc(j);
+  end;
+
+begin
+  j := 0;
+  i := 0;
+  while (i + 3 < ByteCount) and (j < CharCount) do
+  begin
+    if not DecodeOne(@Bytes[i], ByteCount - i, CP, Used) then
+      Break;
+    if CP <= $FFFF then
+    begin
+      PutUnit(Word(CP));
+    end
+    else
+    begin
+      Dec(CP, $10000);
+      PutUnit(Word($D800 + (CP shr 10)));
+      PutUnit(Word($DC00 + (CP and $3FF)));
+    end;
+    Inc(i, Used);
+  end;
+  Result := j;
+end;
+
+{$IFDEF FPC}
+// FPC's TEncoding declares these methods; unused parameters are intentionally
+// ignored because this class only implements Unicode UTF-32 conversion.
+{$push}{$warn 5024 off}
+function TTamUtf32Encoding.GetAnsiBytes(Chars: PAnsiChar; CharCount: Integer): TBytes;
+begin
+  Result := nil;
+end;
+
+function TTamUtf32Encoding.GetAnsiString(Bytes: PByte; ByteCount: Integer): AnsiString;
+begin
+  Result := '';
+end;
+{$pop}
+{$ENDIF}
+{$ENDREGION}
 
 { TamLogger }
 
@@ -1839,6 +1938,7 @@ begin
   cs.Enter;
   try
     RecordErrorLocked(Msg, Kind, E, AExceptionClass);
+
   finally
     cs.Leave;
   end;
@@ -1850,22 +1950,27 @@ begin
     Exit;
   try
     Handler(Self);
+
   except
     on E: Exception do
+    begin
+      // Handler failures must not propagate into Log or discard the message
+      // already stored in the buffer; keep them in diagnostics as leHandler.
       RecordError('OnLog: ' + ExceptionText(E), leHandler, E);
+    end;
   end;
 end;
 
 procedure TamLogger.AddToHistory(const Value: String);
 var
-  I: Integer;
+  i: Integer;
 begin
-  // cs уже удерживается
-  if FHistoryCount >= CHIST_COUNT then
+  // cs is already held by the caller.
+  if FHistoryCount >= Length(FHistory) then
   begin
-    for I := 0 to CHIST_COUNT - 2 do
-      FHistory[I] := FHistory[I + 1];
-    FHistory[CHIST_COUNT - 1] := Value;
+    for i := 0 to High(FHistory) - 1 do
+      FHistory[i] := FHistory[i + 1];
+    FHistory[High(FHistory)] := Value;
   end
   else
   begin
@@ -1886,6 +1991,8 @@ begin
     NewCap := Length(FBuf);
     if NewCap < 4096 then
       NewCap := 4096;
+    // Grow geometrically so many large/multiline records do not cause
+    // quadratic reallocation of the buffer.
     while NewCap < NeedLen do
     begin
       if NewCap > MaxInt div 2 then
@@ -1957,7 +2064,7 @@ var
   Dir, BaseName, Ext, Mask, RecName: string;
   SR: TSearchRec;
   Files: TRotatedFileArray;
-  Count, I, MaxArchived, Seq: Integer;
+  Count, i, MaxArchived, Seq: Integer;
   StampMsec, CutoffMsec, TempCutoff: Int64;
   HasCutoff, NeedDelete: Boolean;
 begin
@@ -1992,6 +2099,7 @@ begin
             end;
           end;
         until FindNext(SR) <> 0;
+
       finally
         FindClose(SR);
       end;
@@ -2003,6 +2111,8 @@ begin
 
     HasCutoff := False;
     CutoffMsec := 0;
+    // RotationMaxAge and RotationCutoffDate may both be set; keep the later
+    // (stricter) cutoff so both retention rules are honored.
     if FRotationMaxAge > 0 then
     begin
       TempCutoff := DateTimeToMsec(Now);
@@ -2025,24 +2135,27 @@ begin
     else
       MaxArchived := Count;
 
-    for I := 0 to Count - 1 do
+    for i := 0 to Count - 1 do
     begin
       NeedDelete := False;
-      if HasCutoff and (Files[I].StampMsec < CutoffMsec) then
+      if HasCutoff and (Files[i].StampMsec < CutoffMsec) then
         NeedDelete := True;
-      if (FRotationMaxFiles > 0) and (I < Count - MaxArchived) then
+      if (FRotationMaxFiles > 0) and (i < Count - MaxArchived) then
         NeedDelete := True;
       if NeedDelete then
       begin
-        if DeleteFile(TPlatformString(Files[I].FilePath)) then
+        if DeleteFile(TPlatformString(Files[i].FilePath)) then
           Result := True
         else
-          RecordErrorLocked('Rotation cleanup: cannot delete "' + Files[I].FilePath + '"', leRotate);
+          RecordErrorLocked('Rotation cleanup: cannot delete "' + Files[i].FilePath + '"', leRotate);
       end;
     end;
+
   except
     on E: Exception do
+    begin
       RecordErrorLocked('Rotation cleanup: ' + ExceptionText(E), leRotate, E);
+    end;
   end;
 end;
 
@@ -2059,9 +2172,12 @@ begin
     FCurrentFileSize := 0;
     FCurrentFileStamp := 0;
     CleanupRotatedFiles;
+
   except
     on E: Exception do
+    begin
       RecordErrorLocked('Rotation: ' + ExceptionText(E), leRotate, E);
+    end;
   end;
 end;
 
@@ -2069,57 +2185,52 @@ procedure TamLogger.DoDump;
 var
   FS: TFileStream;
   Bom: TBytes;
-  WasEmpty: Boolean;
+  FileExisted, WasEmpty: Boolean;
 begin
   if (FBufPos <= 0) or (not FReady) then
     Exit;
   try
     if FRotationEnabled then
       RotateIfNeeded;
-    if FileExists(TPlatformString(FFilename)) then
+    FileExisted := FileExists(TPlatformString(FFilename));
+    if not FileExisted then
     begin
-      FS := TFileStream.Create(TPlatformString(FFilename), fmOpenWrite or fmShareDenyWrite);
-      try
-        FS.Seek(0, soEnd);
-        FCurrentFileSize := FS.Position;
-        WasEmpty := (FS.Position = 0);
-        if WasEmpty and FWriteBom then
-        begin
-          Bom := FEncoding.GetPreamble;
-          if Length(Bom) > 0 then
-            FS.WriteBuffer(Bom[0], Length(Bom));
-        end;
-        FS.WriteBuffer(FBuf[0], FBufPos);
-        FCurrentFileSize := FS.Position;
-      finally
-        FS.Free;
-      end;
-    end
-    else
-    begin
+      // Keep the metadata reset consistent even if the subsequent create fails.
       FCurrentFileSize := 0;
       FCurrentFileStamp := 0;
-      WasEmpty := True;
+    end;
+    if FileExisted then
+      FS := TFileStream.Create(TPlatformString(FFilename),
+        fmOpenWrite or fmShareDenyWrite)
+    else
       FS := TFileStream.Create(TPlatformString(FFilename), fmCreate);
-      try
-        if FWriteBom then
-        begin
-          Bom := FEncoding.GetPreamble;
-          if Length(Bom) > 0 then
-            FS.WriteBuffer(Bom[0], Length(Bom));
-        end;
-        FS.WriteBuffer(FBuf[0], FBufPos);
-        FCurrentFileSize := FS.Position;
-      finally
-        FS.Free;
+    try
+      if FileExisted then
+        FS.Seek(0, soEnd);
+      FCurrentFileSize := FS.Position;
+      WasEmpty := (FCurrentFileSize = 0);
+      // Write the preamble only once, when the file has no bytes yet.
+      if WasEmpty and FWriteBom then
+      begin
+        Bom := FEncoding.GetPreamble;
+        if Length(Bom) > 0 then
+          FS.WriteBuffer(Bom[0], Length(Bom));
       end;
+      FS.WriteBuffer(FBuf[0], FBufPos);
+      FCurrentFileSize := FS.Position;
+
+    finally
+      FreeAndNil(FS);
     end;
     if WasEmpty then
       FCurrentFileStamp := Now;
     FBufPos := 0;
+
   except
     on E: Exception do
+    begin
       RecordErrorLocked('Write "' + FFilename + '": ' + ExceptionText(E), leWrite, E);
+    end;
   end;
 end;
 
@@ -2141,9 +2252,12 @@ begin
     if FCurrentFileSize <= 0 then
       FCurrentFileStamp := 0;
     Result := True;
+
   except
     on E: Exception do
+    begin
       RecordErrorLocked('CleanOldRows: ' + ExceptionText(E), leClean, E);
+    end;
   end;
 end;
 
@@ -2156,6 +2270,7 @@ begin
   try
     FWriteThread.Log := Self;
     FWriteThread.Start;
+
   except
     FreeAndNil(FWriteThread);
     raise;
@@ -2173,7 +2288,7 @@ begin
   T.Terminate;
   FWriteEvent.SetEvent;
   T.WaitFor;
-  T.Free;
+  FreeAndNil(T);
 end;
 
 procedure TamLogger.CreateCleanThread;
@@ -2185,6 +2300,7 @@ begin
   try
     FCleanThread.Log := Self;
     FCleanThread.Start;
+
   except
     FreeAndNil(FCleanThread);
     raise;
@@ -2202,7 +2318,7 @@ begin
   T.Terminate;
   FCleanEvent.SetEvent;
   T.WaitFor;
-  T.Free;
+  FreeAndNil(T);
 end;
 
 procedure TamLogger.EnsureThreads;
@@ -2213,7 +2329,7 @@ begin
     Exit;
   if (not FInitialized) and IsLoadingComponent then
     Exit;
-  // Вызывается под FLifecycleCS; файлы/потоки — вне cs.
+  // Called while FLifecycleCS is held; file/thread operations use separate cs.
   NeedWriter := FReady and (FSaveInterval > 0);
   NeedCleaner := FReady and (FClearInterval > 0) and
     ((FKeepInterval > 0) or (FRotationEnabled and
@@ -2228,10 +2344,15 @@ begin
         FWriteEvent.SetEvent;
     end
     else
+    begin
       FreeWriteThread;
+    end;
+
   except
     on E: Exception do
+    begin
       RecordError('Writer thread: ' + ExceptionText(E), leThread, E);
+    end;
   end;
 
   try
@@ -2243,10 +2364,15 @@ begin
         FCleanEvent.SetEvent;
     end
     else
+    begin
       FreeCleanThread;
+    end;
+
   except
     on E: Exception do
+    begin
       RecordError('Cleaner thread: ' + ExceptionText(E), leThread, E);
+    end;
   end;
 end;
 
@@ -2287,9 +2413,12 @@ begin
     Exit;
   try
     InitializeRuntime;
+
   except
     on E: Exception do
+    begin
       RecordError('Loaded: ' + ExceptionText(E), leConfig, E);
+    end;
   end;
 end;
 
@@ -2341,9 +2470,12 @@ begin
       else
         InitializeRuntime;
     end;
+
   except
     on E: Exception do
+    begin
       RecordError('Create: ' + ExceptionText(E), leConfig, E);
+    end;
   end;
 end;
 
@@ -2353,6 +2485,8 @@ begin
     Exit;
   if IsDesignTime then
     Exit;
+  // Keep the same lock order as lifecycle setters (FLifecycleCS, then cs) so
+  // stopping threads cannot race with file switching or property updates.
   try
     FLifecycleCS.Enter;
     try
@@ -2362,17 +2496,22 @@ begin
           DoDump;
         FActive := False;
         FReady := False;
+
       finally
         cs.Leave;
       end;
       FreeWriteThread;
       FreeCleanThread;
+
     finally
       FLifecycleCS.Leave;
     end;
+
   except
     on E: Exception do
+    begin
       RecordError('Stop: ' + ExceptionText(E), leInternal, E);
+    end;
   end;
 end;
 
@@ -2397,12 +2536,16 @@ begin
     try
       if FReady and (FBufPos > 0) then
         DoDump;
+
     finally
       cs.Leave;
     end;
+
   except
     on E: Exception do
+    begin
       RecordError('Dump: ' + ExceptionText(E), leWrite, E);
+    end;
   end;
 end;
 
@@ -2432,12 +2575,16 @@ begin
         FLastMessage := 'File cleaned.';
         Handler := FOnLog;
       end;
+
     finally
       cs.Leave;
     end;
+
   except
     on E: Exception do
+    begin
       RecordError('CleanOldRows: ' + ExceptionText(E), leClean, E);
+    end;
   end;
   if Changed and Assigned(Handler) then
     InvokeOnLog(Handler);
@@ -2457,6 +2604,7 @@ begin
   cs.Enter;
   try
     Result := FSaveInterval;
+
   finally
     cs.Leave;
   end;
@@ -2471,10 +2619,12 @@ begin
       if Value = FSaveInterval then
         Exit;
       FSaveInterval := Value;
+
     finally
       cs.Leave;
     end;
     EnsureThreads;
+
   finally
     FLifecycleCS.Leave;
   end;
@@ -2485,22 +2635,18 @@ begin
   cs.Enter;
   try
     Result := FBufferSize;
+
   finally
     cs.Leave;
   end;
 end;
 
 procedure TamLogger.SetBufferSize(const Value: Integer);
-var
-  V: Integer;
 begin
-  if Value < 0 then
-    V := 0
-  else
-    V := Value;
   cs.Enter;
   try
-    FBufferSize := V;
+    FBufferSize := NonNegativeInteger(Value);
+
   finally
     cs.Leave;
   end;
@@ -2511,6 +2657,7 @@ begin
   cs.Enter;
   try
     Result := FClearInterval;
+
   finally
     cs.Leave;
   end;
@@ -2525,10 +2672,12 @@ begin
       if Value = FClearInterval then
         Exit;
       FClearInterval := Value;
+
     finally
       cs.Leave;
     end;
     EnsureThreads;
+
   finally
     FLifecycleCS.Leave;
   end;
@@ -2539,6 +2688,7 @@ begin
   cs.Enter;
   try
     Result := FKeepInterval;
+
   finally
     cs.Leave;
   end;
@@ -2553,10 +2703,12 @@ begin
       if Value = FKeepInterval then
         Exit;
       FKeepInterval := Value;
+
     finally
       cs.Leave;
     end;
     EnsureThreads;
+
   finally
     FLifecycleCS.Leave;
   end;
@@ -2570,6 +2722,7 @@ begin
       Result := FEncoding.Clone
     else
       Result := CreateDefaultEncoding;
+
   finally
     cs.Leave;
   end;
@@ -2581,6 +2734,8 @@ var
 begin
   cs.Enter;
   try
+    // Reject encoding switches for a non-empty file: mixing encodings would
+    // break record boundary detection in cleaning and corrupt appended text.
     if (not IsDesignTime) and FInitialized and FReady and (FCurrentFileSize > 0) then
     begin
       RecordErrorLocked('Encoding: cannot change for non-empty log file', leConfig);
@@ -2588,13 +2743,16 @@ begin
     end;
     try
       if Value = nil then
-        NewEnc := CreateDefaultEncoding
+      begin
+        NewEnc := CreateDefaultEncoding;
+      end
       else
       begin
         NewEnc := Value.Clone;
         if NewEnc = nil then
           NewEnc := CreateEncodingByCodePage(Value.CodePage);
       end;
+
     except
       on E: Exception do
       begin
@@ -2602,9 +2760,9 @@ begin
         Exit;
       end;
     end;
-    if FEncoding <> nil then
-      FEncoding.Free;
+    FreeAndNil(FEncoding);
     FEncoding := NewEnc;
+
   finally
     cs.Leave;
   end;
@@ -2615,6 +2773,7 @@ begin
   cs.Enter;
   try
     Result := Integer(FEncoding.CodePage);
+
   finally
     cs.Leave;
   end;
@@ -2633,6 +2792,7 @@ begin
     end;
     try
       NewEnc := CreateEncodingByCodePage(Value);
+
     except
       on E: Exception do
       begin
@@ -2641,9 +2801,9 @@ begin
         Exit;
       end;
     end;
-    if FEncoding <> nil then
-      FEncoding.Free;
+    FreeAndNil(FEncoding);
     FEncoding := NewEnc;
+
   finally
     cs.Leave;
   end;
@@ -2654,6 +2814,7 @@ begin
   cs.Enter;
   try
     Result := FWriteBom;
+
   finally
     cs.Leave;
   end;
@@ -2671,6 +2832,7 @@ begin
       Exit;
     end;
     FWriteBom := Value;
+
   finally
     cs.Leave;
   end;
@@ -2681,6 +2843,7 @@ begin
   cs.Enter;
   try
     Result := FWriteThreadId;
+
   finally
     cs.Leave;
   end;
@@ -2691,6 +2854,7 @@ begin
   cs.Enter;
   try
     FWriteThreadId := Value;
+
   finally
     cs.Leave;
   end;
@@ -2701,6 +2865,7 @@ begin
   cs.Enter;
   try
     Result := FRotationEnabled;
+
   finally
     cs.Leave;
   end;
@@ -2715,10 +2880,12 @@ begin
       if Value = FRotationEnabled then
         Exit;
       FRotationEnabled := Value;
+
     finally
       cs.Leave;
     end;
     EnsureThreads;
+
   finally
     FLifecycleCS.Leave;
   end;
@@ -2729,22 +2896,18 @@ begin
   cs.Enter;
   try
     Result := FRotationMaxSize;
+
   finally
     cs.Leave;
   end;
 end;
 
 procedure TamLogger.SetRotationMaxSize(const Value: Int64);
-var
-  V: Int64;
 begin
-  if Value < 0 then
-    V := 0
-  else
-    V := Value;
   cs.Enter;
   try
-    FRotationMaxSize := V;
+    FRotationMaxSize := NonNegativeInt64(Value);
+
   finally
     cs.Leave;
   end;
@@ -2755,6 +2918,7 @@ begin
   cs.Enter;
   try
     Result := FRotationPeriod;
+
   finally
     cs.Leave;
   end;
@@ -2765,6 +2929,7 @@ begin
   cs.Enter;
   try
     FRotationPeriod := Value;
+
   finally
     cs.Leave;
   end;
@@ -2775,22 +2940,18 @@ begin
   cs.Enter;
   try
     Result := FRotationInterval;
+
   finally
     cs.Leave;
   end;
 end;
 
 procedure TamLogger.SetRotationInterval(const Value: Int64);
-var
-  V: Int64;
 begin
-  if Value < 0 then
-    V := 0
-  else
-    V := Value;
   cs.Enter;
   try
-    FRotationInterval := V;
+    FRotationInterval := NonNegativeInt64(Value);
+
   finally
     cs.Leave;
   end;
@@ -2801,28 +2962,25 @@ begin
   cs.Enter;
   try
     Result := FRotationMaxFiles;
+
   finally
     cs.Leave;
   end;
 end;
 
 procedure TamLogger.SetRotationMaxFiles(const Value: Integer);
-var
-  V: Integer;
 begin
-  if Value < 0 then
-    V := 0
-  else
-    V := Value;
   FLifecycleCS.Enter;
   try
     cs.Enter;
     try
-      FRotationMaxFiles := V;
+      FRotationMaxFiles := NonNegativeInteger(Value);
+
     finally
       cs.Leave;
     end;
     EnsureThreads;
+
   finally
     FLifecycleCS.Leave;
   end;
@@ -2833,28 +2991,25 @@ begin
   cs.Enter;
   try
     Result := FRotationMaxAge;
+
   finally
     cs.Leave;
   end;
 end;
 
 procedure TamLogger.SetRotationMaxAge(const Value: Int64);
-var
-  V: Int64;
 begin
-  if Value < 0 then
-    V := 0
-  else
-    V := Value;
   FLifecycleCS.Enter;
   try
     cs.Enter;
     try
-      FRotationMaxAge := V;
+      FRotationMaxAge := NonNegativeInt64(Value);
+
     finally
       cs.Leave;
     end;
     EnsureThreads;
+
   finally
     FLifecycleCS.Leave;
   end;
@@ -2865,28 +3020,25 @@ begin
   cs.Enter;
   try
     Result := FRotationCutoffDate;
+
   finally
     cs.Leave;
   end;
 end;
 
 procedure TamLogger.SetRotationCutoffDate(const Value: TDateTime);
-var
-  V: TDateTime;
 begin
-  if Value < 0 then
-    V := 0
-  else
-    V := Value;
   FLifecycleCS.Enter;
   try
     cs.Enter;
     try
-      FRotationCutoffDate := V;
+      FRotationCutoffDate := NonNegativeDateTime(Value);
+
     finally
       cs.Leave;
     end;
     EnsureThreads;
+
   finally
     FLifecycleCS.Leave;
   end;
@@ -2897,6 +3049,7 @@ begin
   cs.Enter;
   try
     Result := FFilename;
+
   finally
     cs.Leave;
   end;
@@ -2912,6 +3065,7 @@ begin
   cs.Enter;
   try
     Result := FFilenameTemplate;
+
   finally
     cs.Leave;
   end;
@@ -2927,6 +3081,7 @@ begin
     cs.Enter;
     try
       FFilenameTemplate := V;
+
     finally
       cs.Leave;
     end;
@@ -2937,6 +3092,7 @@ begin
     cs.Enter;
     try
       FFilenameTemplate := '';
+
     finally
       cs.Leave;
     end;
@@ -2948,6 +3104,7 @@ begin
     cs.Enter;
     try
       RecordErrorLocked('FilenameTemplate: empty resolved filename', leConfig);
+
     finally
       cs.Leave;
     end;
@@ -2958,6 +3115,7 @@ begin
     cs.Enter;
     try
       FFilenameTemplate := V;
+
     finally
       cs.Leave;
     end;
@@ -2969,6 +3127,7 @@ begin
   cs.Enter;
   try
     Result := FConfigFile;
+
   finally
     cs.Leave;
   end;
@@ -2979,6 +3138,7 @@ begin
   cs.Enter;
   try
     FConfigFile := Trim(Value);
+
   finally
     cs.Leave;
   end;
@@ -2992,6 +3152,7 @@ begin
       Result := FHistory[Index]
     else
       Result := '';
+
   finally
     cs.Leave;
   end;
@@ -3002,6 +3163,7 @@ begin
   cs.Enter;
   try
     Result := FHistoryCount;
+
   finally
     cs.Leave;
   end;
@@ -3012,6 +3174,7 @@ begin
   cs.Enter;
   try
     Result := FReady;
+
   finally
     cs.Leave;
   end;
@@ -3022,6 +3185,7 @@ begin
   cs.Enter;
   try
     Result := FActive;
+
   finally
     cs.Leave;
   end;
@@ -3032,6 +3196,7 @@ begin
   cs.Enter;
   try
     Result := FLastMessage;
+
   finally
     cs.Leave;
   end;
@@ -3042,6 +3207,7 @@ begin
   cs.Enter;
   try
     Result := FLastError;
+
   finally
     cs.Leave;
   end;
@@ -3052,6 +3218,7 @@ begin
   cs.Enter;
   try
     Result := FLastErrorKind;
+
   finally
     cs.Leave;
   end;
@@ -3062,6 +3229,7 @@ begin
   cs.Enter;
   try
     Result := FLastErrorException;
+
   finally
     cs.Leave;
   end;
@@ -3072,6 +3240,7 @@ begin
   cs.Enter;
   try
     Result := FFailCount;
+
   finally
     cs.Leave;
   end;
@@ -3082,6 +3251,7 @@ begin
   cs.Enter;
   try
     Result := FDroppedCount;
+
   finally
     cs.Leave;
   end;
@@ -3092,6 +3262,7 @@ begin
   cs.Enter;
   try
     Result := FOnLog;
+
   finally
     cs.Leave;
   end;
@@ -3102,6 +3273,7 @@ begin
   cs.Enter;
   try
     FOnLog := Value;
+
   finally
     cs.Leave;
   end;
@@ -3112,28 +3284,10 @@ var
   NewName: string;
 begin
   try
-    if IsDesignTime then
+    // Defer opening the log file while designing or loading DFM/LFM; remember
+    // only the configured name until Loaded/runtime is ready to create files.
+    if IsDesignTime or ((not FInitialized) and IsLoadingComponent) then
     begin
-      if AFilename = '' then
-        NewName := ''
-      else
-        NewName := ExpandFileName(AFilename);
-      cs.Enter;
-      try
-        FFilename := NewName;
-        FFilenameTemplate := '';
-        FReady := False;
-        FActive := False;
-      finally
-        cs.Leave;
-      end;
-      Result := True;
-      Exit;
-    end;
-
-    if (not FInitialized) and IsLoadingComponent then
-    begin
-      // Отложенная инициализация: во время загрузки DFM/LFM файл не открываем.
       if AFilename = '' then
         NewName := ''
       else
@@ -3146,6 +3300,7 @@ begin
         FCurrentFileStamp := 0;
         FReady := False;
         FActive := False;
+
       finally
         cs.Leave;
       end;
@@ -3154,6 +3309,7 @@ begin
     end;
 
     Result := OpenLogFile(AFilename, True);
+
   except
     on E: Exception do
     begin
@@ -3163,6 +3319,8 @@ begin
   end;
 end;
 
+// Called with cs held before each Log while FilenameTemplate is set: resolve
+// date/time tokens and switch files after flushing the old buffer.
 procedure TamLogger.EnsureTemplateFileLocked;
 var
   NewName, FileErr: string;
@@ -3186,6 +3344,7 @@ begin
       RecordErrorLocked('FilenameTemplate "' + NewName + '": ' + FileErr, leFile, nil, ErrClass);
       Exit;
     end;
+
   except
     on E: Exception do
     begin
@@ -3195,16 +3354,19 @@ begin
     end;
   end;
   FFilename := NewName;
-  FCurrentFileSize := 0;
-  FCurrentFileStamp := 0;
-  if (not GetFileInfo(NewName, FCurrentFileSize, FCurrentFileStamp)) or
+  RefreshCurrentFileInfo(NewName);
+  FReady := True;
+  FActive := True;
+end;
+
+procedure TamLogger.RefreshCurrentFileInfo(const AFileName: string);
+begin
+  if (not GetFileInfo(AFileName, FCurrentFileSize, FCurrentFileStamp)) or
      (FCurrentFileSize <= 0) then
   begin
     FCurrentFileSize := 0;
     FCurrentFileStamp := 0;
   end;
-  FReady := True;
-  FActive := True;
 end;
 
 function TamLogger.OpenLogFile(const AFilename: String; AClearTemplate: Boolean): boolean;
@@ -3241,22 +3403,20 @@ begin
           FFilenameTemplate := '';
         FReady := True;
         FActive := True;
-        if (not GetFileInfo(NewName, FCurrentFileSize, FCurrentFileStamp)) or
-           (FCurrentFileSize <= 0) then
-        begin
-          FCurrentFileSize := 0;
-          FCurrentFileStamp := 0;
-        end;
+        RefreshCurrentFileInfo(NewName);
         if FRotationEnabled then
           CleanupRotatedFiles;
+
       finally
         cs.Leave;
       end;
       EnsureThreads;
       Result := True;
+
     finally
       FLifecycleCS.Leave;
     end;
+
   except
     on E: Exception do
     begin
@@ -3306,17 +3466,24 @@ begin
       if (FSaveInterval = 0) or
          ((FSaveInterval > 0) and (FBufferSize > 0) and (FBufPos >= FBufferSize)) then
         DoDump;
+      // Capture the handler under cs but invoke it only after cs is released;
+      // this lets OnLog call logger methods without deadlocking.
       Handler := FOnLog;
+
     finally
       cs.Leave;
     end;
+
   except
     on E: Exception do
     begin
       cs.Enter;
       try
+        // A failed Log call must not propagate: only this record is dropped,
+        // and the failure is preserved in diagnostics.
         Inc(FDroppedCount);
         RecordErrorLocked('Log: ' + ExceptionText(E), leInternal, E);
+
       finally
         cs.Leave;
       end;
@@ -3333,10 +3500,9 @@ var
   Ini: TIniFile;
   SaveMs, KeepMs, CleanMs: Int64;
   LogCP, LogCP64: Int64;
-  BufSize64: Int64;
   BufSize: Integer;
   WBom, WThreadId, RotEnabled: Boolean;
-  RotMaxSize, RotMaxAge, RotMaxFiles64, RotInterval: Int64;
+  RotMaxSize, RotMaxAge, RotInterval: Int64;
   RotPeriod: TamLogRotationPeriod;
   RotMaxFiles: Integer;
   RotCutoffDate: TDateTime;
@@ -3347,6 +3513,8 @@ begin
   if IsDesignTime then
     Exit;
 
+  // Snapshot all current settings first: keys absent from the INI file must
+  // keep their current values, and reading happens without holding cs.
   cs.Enter;
   try
     LogName := FFilename;
@@ -3366,19 +3534,22 @@ begin
     RotMaxFiles := FRotationMaxFiles;
     RotMaxAge := FRotationMaxAge;
     RotCutoffDate := FRotationCutoffDate;
+
   finally
     cs.Leave;
   end;
 
-  if Trim(AFileName) <> '' then
+  RawPath := Trim(AFileName);
+  if RawPath <> '' then
   begin
-    RawPath := Trim(AFileName);
     NewConfigFile := RawPath;
   end
-  else if Trim(NewConfigFile) <> '' then
-    RawPath := Trim(NewConfigFile)
   else
-    RawPath := CDEFAULT_CONFIG_FILENAME;
+  begin
+    RawPath := Trim(NewConfigFile);
+    if RawPath = '' then
+      RawPath := CDEFAULT_CONFIG_FILENAME;
+  end;
 
   FullPath := ResolvePathRelativeToExe(RawPath);
   if not FileExists(TPlatformString(FullPath)) then
@@ -3390,6 +3561,8 @@ begin
   try
     Ini := TIniFile.Create(TPlatformString(FullPath));
     try
+      // Use ValueExists before every read so partial INI files and invalid
+      // values keep the current defaults instead of resetting unrelated fields.
       HasFilenameKey := Ini.ValueExists(CCFG_SECTION_NAME, 'Filename');
       HasTemplateKey := Ini.ValueExists(CCFG_SECTION_NAME, 'FilenameTemplate');
       if HasFilenameKey then
@@ -3403,82 +3576,53 @@ begin
       if HasTemplateKey then
         TplName := ReadIniString(Ini, CCFG_SECTION_NAME, 'FilenameTemplate', TplName);
       if Ini.ValueExists(CCFG_SECTION_NAME, 'SaveInterval') then
-        SaveMs := StrToInt64DefU(ReadIniString(Ini, CCFG_SECTION_NAME, 'SaveInterval', ''), SaveMs);
+        SaveMs := ReadIniInt64(Ini, CCFG_SECTION_NAME, 'SaveInterval', SaveMs);
       if Ini.ValueExists(CCFG_SECTION_NAME, 'BufferSize') then
-      begin
-        BufSize64 := StrToInt64DefU(ReadIniString(Ini, CCFG_SECTION_NAME,
-          'BufferSize', ''), BufSize);
-        if BufSize64 < 0 then
-          BufSize := 0
-        else if BufSize64 > MaxInt then
-          BufSize := MaxInt
-        else
-          BufSize := Integer(BufSize64);
-      end;
+        BufSize := NonNegativeInteger(ReadIniInt64(Ini, CCFG_SECTION_NAME,
+          'BufferSize', BufSize));
       if Ini.ValueExists(CCFG_SECTION_NAME, 'KeepInterval') then
-        KeepMs := StrToInt64DefU(ReadIniString(Ini, CCFG_SECTION_NAME, 'KeepInterval', ''), KeepMs);
+        KeepMs := ReadIniInt64(Ini, CCFG_SECTION_NAME, 'KeepInterval', KeepMs);
       if Ini.ValueExists(CCFG_SECTION_NAME, 'ClearInterval') then
-        CleanMs := StrToInt64DefU(ReadIniString(Ini, CCFG_SECTION_NAME, 'ClearInterval', ''), CleanMs);
+        CleanMs := ReadIniInt64(Ini, CCFG_SECTION_NAME, 'ClearInterval', CleanMs);
       if Ini.ValueExists(CCFG_SECTION_NAME, 'EncodingCodePage') then
       begin
-        LogCP64 := StrToInt64DefU(ReadIniString(Ini, CCFG_SECTION_NAME,
-          'EncodingCodePage', ''), LogCP);
+        LogCP64 := ReadIniInt64(Ini, CCFG_SECTION_NAME, 'EncodingCodePage', LogCP);
         if (LogCP64 < 0) or (LogCP64 > MaxInt) then
           LogCP64 := 65001;
         LogCP := Integer(LogCP64);
       end;
       if Ini.ValueExists(CCFG_SECTION_NAME, 'WriteBom') then
-        WBom := ParseBoolText(ReadIniString(Ini, CCFG_SECTION_NAME, 'WriteBom', ''), WBom);
+        WBom := ReadIniBool(Ini, CCFG_SECTION_NAME, 'WriteBom', WBom);
       if Ini.ValueExists(CCFG_SECTION_NAME, 'WriteThreadId') then
-        WThreadId := ParseBoolText(ReadIniString(Ini, CCFG_SECTION_NAME,
-          'WriteThreadId', ''), WThreadId);
+        WThreadId := ReadIniBool(Ini, CCFG_SECTION_NAME, 'WriteThreadId', WThreadId);
       if Ini.ValueExists(CCFG_SECTION_NAME, 'RotationEnabled') then
-        RotEnabled := ParseBoolText(ReadIniString(Ini, CCFG_SECTION_NAME,
-          'RotationEnabled', ''), RotEnabled);
+        RotEnabled := ReadIniBool(Ini, CCFG_SECTION_NAME, 'RotationEnabled', RotEnabled);
       if Ini.ValueExists(CCFG_SECTION_NAME, 'RotationMaxSize') then
-      begin
-        RotMaxSize := StrToInt64DefU(ReadIniString(Ini, CCFG_SECTION_NAME,
-          'RotationMaxSize', ''), RotMaxSize);
-        if RotMaxSize < 0 then
-          RotMaxSize := 0;
-      end;
+        RotMaxSize := NonNegativeInt64(ReadIniInt64(Ini, CCFG_SECTION_NAME,
+          'RotationMaxSize', RotMaxSize));
       if Ini.ValueExists(CCFG_SECTION_NAME, 'RotationPeriod') then
         RotPeriod := ParseRotationPeriodText(ReadIniString(Ini, CCFG_SECTION_NAME,
           'RotationPeriod', ''));
       if Ini.ValueExists(CCFG_SECTION_NAME, 'RotationInterval') then
-      begin
-        RotInterval := StrToInt64DefU(ReadIniString(Ini, CCFG_SECTION_NAME,
-          'RotationInterval', ''), RotInterval);
-        if RotInterval < 0 then
-          RotInterval := 0;
-      end;
+        RotInterval := NonNegativeInt64(ReadIniInt64(Ini, CCFG_SECTION_NAME,
+          'RotationInterval', RotInterval));
       if Ini.ValueExists(CCFG_SECTION_NAME, 'RotationMaxFiles') then
-      begin
-        RotMaxFiles64 := StrToInt64DefU(ReadIniString(Ini, CCFG_SECTION_NAME,
-          'RotationMaxFiles', ''), RotMaxFiles);
-        if RotMaxFiles64 < 0 then
-          RotMaxFiles := 0
-        else if RotMaxFiles64 > MaxInt then
-          RotMaxFiles := MaxInt
-        else
-          RotMaxFiles := Integer(RotMaxFiles64);
-      end;
+        RotMaxFiles := NonNegativeInteger(ReadIniInt64(Ini, CCFG_SECTION_NAME,
+          'RotationMaxFiles', RotMaxFiles));
       if Ini.ValueExists(CCFG_SECTION_NAME, 'RotationMaxAge') then
-      begin
-        RotMaxAge := StrToInt64DefU(ReadIniString(Ini, CCFG_SECTION_NAME,
-          'RotationMaxAge', ''), RotMaxAge);
-        if RotMaxAge < 0 then
-          RotMaxAge := 0;
-      end;
+        RotMaxAge := NonNegativeInt64(ReadIniInt64(Ini, CCFG_SECTION_NAME,
+          'RotationMaxAge', RotMaxAge));
       if Ini.ValueExists(CCFG_SECTION_NAME, 'RotationCutoffDate') then
       begin
         if not TryParseDateText(ReadIniString(Ini, CCFG_SECTION_NAME,
           'RotationCutoffDate', ''), RotCutoffDate) then
           RotCutoffDate := 0;
       end;
+
     finally
-      Ini.Free;
+      FreeAndNil(Ini);
     end;
+
   except
     on E: Exception do
     begin
@@ -3489,6 +3633,7 @@ begin
 
   try
     NewEnc := CreateEncodingByCodePage(Integer(LogCP));
+
   except
     on E: Exception do
     begin
@@ -3499,7 +3644,9 @@ begin
   end;
 
   if Trim(TplName) <> '' then
-    TargetName := ResolvePathRelativeToExe(ResolveFilenameTemplate(TplName, Now))
+  begin
+    TargetName := ResolvePathRelativeToExe(ResolveFilenameTemplate(TplName, Now));
+  end
   else
   begin
     if Trim(LogName) = '' then
@@ -3509,6 +3656,8 @@ begin
   if TargetName = '' then
     TargetName := ExtractFilePath(ParamStr(0)) + CDEFAULT_FILENAME;
 
+  // During DFM/LFM loading only remember the parsed values; Loaded will open
+  // the target file and start background threads once loading is complete.
   if (not FInitialized) and IsLoadingComponent then
   begin
     cs.Enter;
@@ -3517,8 +3666,7 @@ begin
       FBufferSize := BufSize;
       FKeepInterval := KeepMs;
       FClearInterval := CleanMs;
-      if FEncoding <> nil then
-        FEncoding.Free;
+      FreeAndNil(FEncoding);
       FEncoding := NewEnc;
       FWriteBom := WBom;
       FWriteThreadId := WThreadId;
@@ -3536,6 +3684,7 @@ begin
       FCurrentFileStamp := 0;
       FReady := False;
       FActive := False;
+
     finally
       cs.Leave;
     end;
@@ -3543,6 +3692,9 @@ begin
     Exit;
   end;
 
+  // For a live logger, stop worker threads before swapping the encoding and
+  // filename so no thread can observe a half-applied configuration. Opening the
+  // new file restarts the required threads afterwards.
   try
     FLifecycleCS.Enter;
     try
@@ -3552,6 +3704,7 @@ begin
           DoDump;
         FActive := False;
         FReady := False;
+
       finally
         cs.Leave;
       end;
@@ -3563,8 +3716,7 @@ begin
         FBufferSize := BufSize;
         FKeepInterval := KeepMs;
         FClearInterval := CleanMs;
-        if FEncoding <> nil then
-          FEncoding.Free;
+        FreeAndNil(FEncoding);
         FEncoding := NewEnc;
         NewEnc := nil;
         FWriteBom := WBom;
@@ -3581,18 +3733,22 @@ begin
         FConfigFile := NewConfigFile;
         FCurrentFileSize := 0;
         FCurrentFileStamp := 0;
+
       finally
         cs.Leave;
       end;
+
     finally
       FLifecycleCS.Leave;
     end;
     Result := OpenLogFile(TargetName, False);
+
   except
     on E: Exception do
     begin
-      if NewEnc <> nil then
-        NewEnc.Free;
+      // NewEnc stays owned here only when an error occurs before it is
+      // transferred into FEncoding.
+      FreeAndNil(NewEnc);
       RecordError('LoadConfig: ' + ExceptionText(E), leConfig, E);
       Result := False;
     end;
